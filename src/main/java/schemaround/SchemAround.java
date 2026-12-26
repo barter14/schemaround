@@ -13,6 +13,16 @@ import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
 import org.lwjgl.glfw.GLFW;
 
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.command.argument.BlockArgumentParser;
+import net.minecraft.registry.Registries;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -26,6 +36,9 @@ public class SchemAround implements ClientModInitializer {
     private static final int BLOCKS_PER_TICK = 50;
     private final ArrayDeque<String> queue = new ArrayDeque<>();
     private boolean wasDown;
+    private boolean wasDown2;
+    private final List<Ghost> ghosts = new ArrayList<>();
+    private ClientWorld ghostWorld;
     private Path folder;
 
     @Override
@@ -51,6 +64,13 @@ public class SchemAround implements ClientModInitializer {
             }
         }
         wasDown = down;
+
+        boolean down2 = client.currentScreen == null
+                && (InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_LEFT_ALT)
+                        || InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_RIGHT_ALT))
+                && InputUtil.isKeyPressed(client.getWindow(), GLFW.GLFW_KEY_2);
+        if (down2 && !wasDown2) client.setScreen(new PickScreen());
+        wasDown2 = down2;
 
         for (int i = 0; i < BLOCKS_PER_TICK && !queue.isEmpty(); i++) {
             client.player.networkHandler.sendChatCommand(queue.poll());
@@ -173,6 +193,125 @@ public class SchemAround implements ClientModInitializer {
             out.add(new Entry(i % width, i / (width * length), (i / width) % length, states[id]));
         }
         return out;
+    }
+
+    private record Ghost(BlockPos pos, BlockState placed, BlockState original) {}
+
+    private List<Entry> read(Path source) throws Exception {
+        NbtCompound root = NbtIo.readCompressed(source, NbtSizeTracker.ofUnlimitedBytes());
+        return source.toString().toLowerCase().endsWith(".litematic") ? readLitematic(root) : readSchem(root);
+    }
+
+    // Client-side only: nothing is sent to the server
+    private void showGhosts(MinecraftClient client, List<Path> sources) {
+        clearGhosts(client);
+        ghostWorld = client.world;
+        BlockPos feet = client.player.getBlockPos();
+        int nextX = 0;
+        boolean first = true;
+        int failed = 0;
+        for (Path source : sources) {
+            try {
+                List<Entry> entries = read(source);
+                if (entries.isEmpty()) continue;
+                int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+                int maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+                for (Entry e : entries) {
+                    minX = Math.min(minX, e.x()); maxX = Math.max(maxX, e.x());
+                    minY = Math.min(minY, e.y());
+                    minZ = Math.min(minZ, e.z()); maxZ = Math.max(maxZ, e.z());
+                }
+                int width = maxX - minX + 1;
+                // The first one surrounds you, the others line up beside it
+                int startX = first ? feet.getX() - width / 2 : nextX;
+                BlockPos origin = new BlockPos(startX - minX, feet.getY() - minY,
+                        feet.getZ() - (maxZ - minZ + 1) / 2 - minZ);
+                nextX = startX + width + 2;
+                first = false;
+
+                for (Entry e : entries) {
+                    BlockPos p = origin.add(e.x(), e.y(), e.z());
+                    if (p.equals(feet) || p.equals(feet.up())) continue;
+                    BlockState original = client.world.getBlockState(p);
+                    if (!original.isAir()) continue;
+                    try {
+                        BlockState state = BlockArgumentParser.block(Registries.BLOCK, e.state(), false).blockState();
+                        if (client.world.setBlockState(p, state, Block.NOTIFY_LISTENERS | Block.FORCE_STATE)) {
+                            ghosts.add(new Ghost(p, state, original));
+                        }
+                    } catch (Exception unknownBlock) {
+                        // skip blocks this Minecraft version doesn't have
+                    }
+                }
+            } catch (Exception e) {
+                failed++;
+            }
+        }
+        say(client, "Showing " + ghosts.size() + " fake blocks" + (failed > 0 ? ", " + failed + " file(s) failed" : ""));
+    }
+
+    private void clearGhosts(MinecraftClient client) {
+        if (client.world == ghostWorld && ghostWorld != null) {
+            for (Ghost g : ghosts) {
+                if (client.world.getBlockState(g.pos()) == g.placed()) {
+                    client.world.setBlockState(g.pos(), g.original(), Block.NOTIFY_LISTENERS | Block.FORCE_STATE);
+                }
+            }
+        }
+        ghosts.clear();
+    }
+
+    private class PickScreen extends Screen {
+        private static final int PER_PAGE = 6;
+        private final List<Path> files = new ArrayList<>();
+        private final Set<Path> picked = new LinkedHashSet<>();
+        private int page;
+
+        PickScreen() {
+            super(Text.literal("Pick schematics"));
+            try (Stream<Path> list = Files.list(folder)) {
+                list.filter(p -> p.toString().toLowerCase().endsWith(".litematic")
+                                || p.toString().toLowerCase().endsWith(".schem"))
+                        .sorted()
+                        .forEach(files::add);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+
+        @Override
+        protected void init() {
+            int left = width / 2 - 100;
+            for (int i = 0; i < PER_PAGE && page * PER_PAGE + i < files.size(); i++) {
+                Path path = files.get(page * PER_PAGE + i);
+                addDrawableChild(ButtonWidget.builder(label(path), button -> {
+                    if (!picked.remove(path)) picked.add(path);
+                    button.setMessage(label(path));
+                }).dimensions(left, 35 + i * 22, 200, 20).build());
+            }
+            addDrawableChild(ButtonWidget.builder(Text.literal("Next page"), b -> {
+                page = (page + 1) * PER_PAGE < files.size() ? page + 1 : 0;
+                clearAndInit();
+            }).dimensions(left, 170, 200, 20).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Show"), b -> {
+                close();
+                showGhosts(client, new ArrayList<>(picked));
+            }).dimensions(left, 192, 98, 20).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal("Remove fake blocks"), b -> {
+                close();
+                clearGhosts(client);
+            }).dimensions(left + 102, 192, 98, 20).build());
+        }
+
+        private Text label(Path path) {
+            return Text.literal((picked.contains(path) ? "[X] " : "[ ] ") + path.getFileName());
+        }
+
+        @Override
+        public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+            super.render(context, mouseX, mouseY, delta);
+            context.drawCenteredTextWithShadow(textRenderer, title, width / 2, 15, 0xFFFFFFFF);
+        }
     }
 
     private void say(MinecraftClient client, String message) {
